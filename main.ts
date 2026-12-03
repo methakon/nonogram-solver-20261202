@@ -11,6 +11,8 @@ type Puzzle = {
   cols: Int32Array[];
   rowSum: Int32Array;
   colSum: Int32Array;
+  rowSlack: Int32Array;
+  colSlack: Int32Array;
 };
 
 function parsePuzzle(text: string): Puzzle {
@@ -25,12 +27,15 @@ function parsePuzzle(text: string): Puzzle {
   const cols: Int32Array[] = [];
   const rowSum = new Int32Array(h);
   const colSum = new Int32Array(w);
+  const rowSlack = new Int32Array(h);
+  const colSlack = new Int32Array(w);
   for (let r = 0; r < h; r++) {
     const c = parseClues(lines[1 + r] ?? '');
     rows.push(c);
     let s = 0;
     for (let i = 0; i < c.length; i++) s += c[i]!;
     rowSum[r] = s;
+    rowSlack[r] = c.length === 0 ? w : w - s - (c.length - 1);
   }
   for (let c = 0; c < w; c++) {
     const cl = parseClues(lines[1 + h + c] ?? '');
@@ -38,8 +43,9 @@ function parsePuzzle(text: string): Puzzle {
     let s = 0;
     for (let i = 0; i < cl.length; i++) s += cl[i]!;
     colSum[c] = s;
+    colSlack[c] = cl.length === 0 ? h : h - s - (cl.length - 1);
   }
-  return { w, h, rows, cols, rowSum, colSum };
+  return { w, h, rows, cols, rowSum, colSum, rowSlack, colSlack };
 }
 
 const MAX_L = 128;
@@ -51,6 +57,8 @@ const bwd = new Uint8Array((MAX_K + 1) * (MAX_L + 1));
 const canFill = new Uint8Array(MAX_L);
 const canDot = new Uint8Array(MAX_L);
 const diffFill = new Int32Array(MAX_L + 1);
+const minStart = new Int32Array(MAX_K);
+const maxStart = new Int32Array(MAX_K);
 const changedIdx = new Int32Array(MAX_L);
 
 function solveLine(
@@ -62,12 +70,15 @@ function solveLine(
 ): number {
   const K = clues.length;
   let unks = 0;
+  let fills = 0;
   for (let i = 0; i < L; i++) {
     const v = grid[start + i * step]!;
     lineBuf[i] = v;
     if (v === 0) unks++;
+    else if (v === 2) fills++;
     prefDot[i + 1] = prefDot[i]! + (v === 1 ? 1 : 0);
   }
+
   if (K === 0) {
     let ch = 0;
     for (let i = 0; i < L; i++) {
@@ -80,8 +91,8 @@ function solveLine(
     }
     return ch;
   }
+
   if (unks === 0) {
-    // Fast verification of complete line
     let blk = 0;
     let bi = 0;
     for (let i = 0; i < L; i++) {
@@ -98,24 +109,67 @@ function solveLine(
     return bi === K ? 0 : -1;
   }
 
+  // O(K) exact leftmost/rightmost overlap fast-path when no '#' or '.' constraints exist
+  if (unks === L) {
+    let pos = 0;
+    for (let j = 0; j < K; j++) {
+      minStart[j] = pos;
+      pos += clues[j]! + 1;
+    }
+    pos = L;
+    for (let j = K - 1; j >= 0; j--) {
+      pos -= clues[j]!;
+      maxStart[j] = pos;
+      pos--;
+    }
+    let ch = 0;
+    for (let j = 0; j < K; j++) {
+      const s0 = maxStart[j]!;
+      const e0 = minStart[j]! + clues[j]!;
+      for (let i = s0; i < e0; i++) {
+        if (grid[start + i * step] === 0) {
+          grid[start + i * step] = 2;
+          changedIdx[ch++] = i;
+        }
+      }
+    }
+    return ch;
+  }
+
+  // Tight bounds for bounded DP
+  let p = 0;
+  for (let j = 0; j < K; j++) {
+    minStart[j] = p;
+    p += clues[j]! + 1;
+  }
+  p = L;
+  for (let j = K - 1; j >= 0; j--) {
+    p -= clues[j]!;
+    maxStart[j] = p;
+    p--;
+  }
+
   const stride = L + 1;
   fwd.fill(0, 0, (K + 1) * stride);
   fwd[0] = 1;
-  for (let p = 1; p <= L; p++) {
-    fwd[p] = lineBuf[p - 1] !== 2 ? fwd[p - 1]! : 0;
+  for (let pos = 1; pos <= L; pos++) {
+    if (lineBuf[pos - 1] === 2) break;
+    fwd[pos] = 1;
   }
 
   for (let j = 1; j <= K; j++) {
     const b = clues[j - 1]!;
     const rowOff = j * stride;
     const prevOff = (j - 1) * stride;
-    for (let p = 1; p <= L; p++) {
+    const lo = minStart[j - 1]! + b;
+    const hi = j === K ? L : maxStart[j - 1]! + b + (L - (maxStart[j - 1]! + b));
+    for (let pos = lo; pos <= hi; pos++) {
       let ok = 0;
-      if (lineBuf[p - 1] !== 2 && fwd[rowOff + p - 1]) {
+      if (lineBuf[pos - 1] !== 2 && fwd[rowOff + pos - 1]) {
         ok = 1;
-      } else if (p >= b) {
-        const s = p - b;
-        if (prefDot[p]! - prefDot[s]! === 0) {
+      } else {
+        const s = pos - b;
+        if (s >= minStart[j - 1]! && s <= maxStart[j - 1]! && prefDot[pos]! - prefDot[s]! === 0) {
           if (s === 0) {
             if (j === 1) ok = 1;
           } else if (lineBuf[s - 1] !== 2 && fwd[prevOff + s - 1]) {
@@ -123,28 +177,31 @@ function solveLine(
           }
         }
       }
-      fwd[rowOff + p] = ok;
+      fwd[rowOff + pos] = ok;
     }
   }
   if (!fwd[K * stride + L]) return -1;
 
   bwd.fill(0, 0, (K + 1) * stride);
   bwd[K * stride + L] = 1;
-  for (let p = L - 1; p >= 0; p--) {
-    bwd[K * stride + p] = lineBuf[p] !== 2 ? bwd[K * stride + p + 1]! : 0;
+  for (let pos = L - 1; pos >= 0; pos--) {
+    if (lineBuf[pos] === 2) break;
+    bwd[K * stride + pos] = 1;
   }
 
   for (let j = K - 1; j >= 0; j--) {
     const b = clues[j]!;
     const rowOff = j * stride;
     const nextOff = (j + 1) * stride;
-    for (let p = L - 1; p >= 0; p--) {
+    const lo = minStart[j]!;
+    const hi = maxStart[j]!;
+    for (let pos = L - 1; pos >= lo; pos--) {
       let ok = 0;
-      if (lineBuf[p] !== 2 && bwd[rowOff + p + 1]) {
+      if (lineBuf[pos] !== 2 && bwd[rowOff + pos + 1]) {
         ok = 1;
-      } else if (p + b <= L) {
-        const e = p + b;
-        if (prefDot[e]! - prefDot[p]! === 0) {
+      } else if (pos <= hi) {
+        const e = pos + b;
+        if (prefDot[e]! - prefDot[pos]! === 0) {
           if (e === L) {
             if (j === K - 1) ok = 1;
           } else if (lineBuf[e] !== 2 && bwd[nextOff + e + 1]) {
@@ -152,7 +209,7 @@ function solveLine(
           }
         }
       }
-      bwd[rowOff + p] = ok;
+      bwd[rowOff + pos] = ok;
     }
   }
 
@@ -164,7 +221,9 @@ function solveLine(
     const b = clues[j]!;
     const prevOff = j * stride;
     const nextOff = (j + 1) * stride;
-    for (let s = 0; s + b <= L; s++) {
+    const lo = minStart[j]!;
+    const hi = maxStart[j]!;
+    for (let s = lo; s <= hi; s++) {
       const e = s + b;
       if (prefDot[e]! - prefDot[s]! !== 0) continue;
       if (s === 0 ? j !== 0 : lineBuf[s - 1] === 2 || fwd[prevOff + s - 1] !== 1) continue;
@@ -180,6 +239,9 @@ function solveLine(
     if (acc > 0) canFill[i] = 1;
   }
 
+  if (fills === 0 && L - unks === 0) {
+    // Already handled above, but keep general dot check
+  }
   for (let i = 0; i < L; i++) {
     if (lineBuf[i] === 2) continue;
     for (let j = 0; j <= K; j++) {
@@ -239,8 +301,12 @@ class Solver {
     if (dirtySeed) {
       for (let i = 0; i < dirtySeed.length; i++) push(dirtySeed[i]!);
     } else {
-      for (let r = 0; r < h; r++) push(r);
-      for (let c = 0; c < w; c++) push(h + c);
+      // Push tighter-slack lines first
+      const order: { lid: number; sl: number }[] = [];
+      for (let r = 0; r < h; r++) order.push({ lid: r, sl: this.p.rowSlack[r]! });
+      for (let c = 0; c < w; c++) order.push({ lid: h + c, sl: this.p.colSlack[c]! });
+      order.sort((a, b) => a.sl - b.sl || a.lid - b.lid);
+      for (let i = 0; i < order.length; i++) push(order[i]!.lid);
     }
 
     let gained = 0;
@@ -279,10 +345,11 @@ class Solver {
   }
 
   pickCandidates(grid: Uint8Array, limit: number): Int32Array {
-    const { w, h, rowSum, colSum } = this.p;
+    const { w, h, rowSlack, colSlack } = this.p;
     const scored: { idx: number; sc: number }[] = [];
     for (let r = 0; r < h; r++) {
       const base = r * w;
+      const rSc = 100 / (rowSlack[r]! + 1);
       for (let c = 0; c < w; c++) {
         const idx = base + c;
         if (grid[idx] !== 0) continue;
@@ -291,8 +358,8 @@ class Solver {
         if (r + 1 < h && grid[idx + w] !== 0) nb++;
         if (c > 0 && grid[idx - 1] !== 0) nb++;
         if (c + 1 < w && grid[idx + 1] !== 0) nb++;
-        const dens = (rowSum[r]! / w + colSum[c]! / h) * 10;
-        scored.push({ idx, sc: nb * 100 + dens });
+        const cSc = 100 / (colSlack[c]! + 1);
+        scored.push({ idx, sc: nb * 120 + rSc + cSc });
       }
     }
     scored.sort((a, b) => b.sc - a.sc || a.idx - b.idx);
@@ -300,6 +367,38 @@ class Solver {
     const out = new Int32Array(n);
     for (let i = 0; i < n; i++) out[i] = scored[i]!.idx;
     return out;
+  }
+
+  // Bit-parallel intersection of g1 and g2 using BigInt 64-bit chunks
+  intersectInto(grid: Uint8Array, g1: Uint8Array, g2: Uint8Array): number[] {
+    const dirty: number[] = [];
+    const len = grid.length;
+    const w = this.p.w;
+    const h = this.p.h;
+    // Check 16 cells per word via BigInt or fast unrolled uint32
+    const dv1 = new DataView(g1.buffer, g1.byteOffset, len - (len & 3));
+    const dv2 = new DataView(g2.buffer, g2.byteOffset, len - (len & 3));
+    const n4 = len >> 2;
+    for (let wi = 0; wi < n4; wi++) {
+      const a = dv1.getUint32(wi << 2, true);
+      const b = dv2.getUint32(wi << 2, true);
+      if (a !== b && ((a ^ b) & 0x03030303) === 0x03030303) continue;
+      const base = wi << 2;
+      for (let k = 0; k < 4; k++) {
+        const idx = base + k;
+        if (grid[idx] === 0 && g1[idx] !== 0 && g1[idx] === g2[idx]) {
+          grid[idx] = g1[idx]!;
+          dirty.push(Math.floor(idx / w), h + (idx % w));
+        }
+      }
+    }
+    for (let idx = n4 << 2; idx < len; idx++) {
+      if (grid[idx] === 0 && g1[idx] !== 0 && g1[idx] === g2[idx]) {
+        grid[idx] = g1[idx]!;
+        dirty.push(Math.floor(idx / w), h + (idx % w));
+      }
+    }
+    return dirty;
   }
 
   search(grid: Uint8Array, depth: number): Uint8Array | null {
@@ -312,7 +411,7 @@ class Solver {
     let bestG1: Uint8Array | null = null;
     let bestG2: Uint8Array | null = null;
 
-    const maxCands = depth === 0 ? 20 : depth <= 2 ? 8 : 4;
+    const maxCands = depth === 0 ? 40 : depth <= 2 ? 10 : 4;
     while (this.work < this.maxWork) {
       if (this.isSolved(grid)) return grid;
       const cands = this.pickCandidates(grid, maxCands);
@@ -353,16 +452,8 @@ class Solver {
           continue;
         }
 
-        let inter = 0;
-        const dirty: number[] = [];
-        for (let k = 0; k < grid.length; k++) {
-          if (grid[k] === 0 && g1[k] !== 0 && g1[k] === g2[k]) {
-            grid[k] = g1[k]!;
-            dirty.push(Math.floor(k / this.p.w), this.p.h + (k % this.p.w));
-            inter++;
-          }
-        }
-        if (inter > 0) {
+        const dirty = this.intersectInto(grid, g1, g2);
+        if (dirty.length > 0) {
           if (this.propagate(grid, dirty) < 0) return null;
           progress = true;
           continue;
@@ -399,7 +490,7 @@ class Solver {
 
 function solvePuzzle(p: Puzzle): Uint8Array {
   const grid = new Uint8Array(p.w * p.h);
-  const budget = p.w * p.h > 2500 ? 70_000 : 120_000;
+  const budget = p.w * p.h > 2500 ? 90_000 : 140_000;
   const solver = new Solver(p, budget);
   if (solver.propagate(grid) < 0) return grid;
   const solved = solver.search(grid, 0);
